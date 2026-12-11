@@ -1,6 +1,6 @@
 name: ai-service-ci
 
-# Install deps + run the pytest suite (auth/config + model-listing) on every push/PR.
+# Install deps + run the pytest suite (auth/config + committed-key check) on every push/PR.
 # ENVIRONMENT=test keeps the service out of the fail-closed production auth path (auth.py)
 # so the suite can import without a configured SERVICE_API_KEY.
 
