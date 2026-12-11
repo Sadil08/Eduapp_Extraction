@@ -32,16 +32,30 @@ def _csv_env(name: str) -> list[str]:
 GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID")
 GCP_LOCATION = os.getenv("GCP_LOCATION", "asia-south1")
 GOOGLE_APPLICATION_CREDENTIALS = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
 
-PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gemini-2.5-flash")
-FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-1.5-flash")
+# Which SDK talks to Gemini:
+#   "vertex" — Vertex AI (GCP project + service account; production)
+#   "genai"  — Gemini Developer API with an AI Studio key (free tier; testing)
+# Default: vertex when GCP_PROJECT_ID is set, otherwise genai if an API key exists.
+AI_BACKEND = os.getenv("AI_BACKEND", "").strip().lower() or (
+    "vertex" if GCP_PROJECT_ID or not GOOGLE_API_KEY else "genai"
+)
+
+PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gemini-3.5-flash")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.1-flash-lite")
 MODEL_MAX_RETRIES = _int_env("MODEL_MAX_RETRIES", 3)
+
+# ── Environment ───────────────────────────────────────────────────────────────
+# Anything other than development/local/test is treated as a deployed environment,
+# where authentication is MANDATORY (fail-closed — see auth.py).
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+IS_PRODUCTION = ENVIRONMENT not in {"development", "dev", "local", "test"}
 
 # ── Authentication ────────────────────────────────────────────────────────────
 # Comma-separated accepted API keys (header: X-API-Key). If none are set, auth
 # is DISABLED so local dev still works — but a warning is logged at startup and
-# production deployments MUST set SERVICE_API_KEY.
+# production deployments MUST set SERVICE_API_KEY (enforced fail-closed in auth.py).
 SERVICE_API_KEYS = set(_csv_env("SERVICE_API_KEY"))
 AUTH_ENABLED = bool(SERVICE_API_KEYS)
 
