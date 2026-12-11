@@ -9,7 +9,7 @@ import logging
 import uvicorn
 from model_loader import ModelLoader
 from token_logger import token_logger
-from vertexai.generative_models import Part
+from model_loader import make_part
 from PIL import Image
 import io
 import os
@@ -455,7 +455,7 @@ async def extract_paper(
 
         # Build the parts list for Gemini
         parts = []
-        question_part = Part.from_data(data=question_bytes, mime_type=q_mime)
+        question_part = make_part(question_bytes, q_mime)
         parts.append(question_part)
 
         answer_part = None
@@ -463,7 +463,7 @@ async def extract_paper(
             answer_bytes = await _read_upload_validated(
                 answerPaper, config.ALLOWED_PAPER_TYPES, "answer paper")
             a_mime = answerPaper.content_type or "application/pdf"
-            answer_part = Part.from_data(data=answer_bytes, mime_type=a_mime)
+            answer_part = make_part(answer_bytes, a_mime)
             parts.append(answer_part)
 
         # Build context string
