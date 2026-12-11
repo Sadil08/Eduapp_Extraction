@@ -1,0 +1,8 @@
+# Only what the image needs; keeps .env, keys, logs and venv out of the build.
+*
+!requirements-prod.txt
+!auth.py
+!config.py
+!main.py
+!model_loader.py
+!token_logger.py
