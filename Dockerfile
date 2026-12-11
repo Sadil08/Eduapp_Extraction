@@ -1,29 +1,14 @@
-# Use official Python runtime as a parent image
-FROM python:3.10-slim
-
-# Set working directory
+FROM python:3.12-slim
 WORKDIR /app
-
-# Set environment variables
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
 # Fail closed: config.py treats anything except dev/local/test as production.
-ENV ENVIRONMENT=production
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 ENVIRONMENT=production
 
-# Install system dependencies (if any needed for Pillow or others)
-# RUN apt-get update && apt-get install -y --no-install-recommends gcc && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements file
 COPY requirements-prod.txt .
-
-# Install dependencies
 RUN pip install --no-cache-dir -r requirements-prod.txt
 
-# Copy the rest of the application code
-COPY . .
-
-# Expose the port the app runs on
+COPY auth.py config.py main.py model_loader.py token_logger.py ./
+RUN useradd --system app && mkdir logs && chown app logs
+USER app
 EXPOSE 8000
-
-# Command to run the application
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=4)" || exit 1
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

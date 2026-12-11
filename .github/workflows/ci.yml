@@ -1,6 +1,6 @@
 name: ai-service-ci
 
-# Install deps + run the pytest suite (auth/config + committed-key check) on every push/PR.
+# Tests on every push/PR, using the same packages the image ships; then the Docker image.
 # ENVIRONMENT=test keeps the service out of the fail-closed production auth path (auth.py)
 # so the suite can import without a configured SERVICE_API_KEY.
 
@@ -9,6 +9,9 @@ on:
     branches: ["**"]
   pull_request:
     branches: ["**"]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -27,8 +30,42 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-prod.txt
           pip install pytest
 
       - name: Run tests
         run: pytest -q tests/
+
+  image:
+    needs: test # never build what failed its tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/sadil08/eduapp-ai
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t app:ci .
+
+      - name: Check the image starts and refuses callers without the key
+        run: |
+          docker run -d --name ai -p 127.0.0.1:8000:8000 -e SERVICE_API_KEY=ci-only -e AI_BACKEND=genai -e GEMINI_API_KEY=ci-not-a-real-key app:ci
+          for _ in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:8000/ && break; sleep 2; done
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/extract -F file=@Dockerfile)
+          echo "without key: HTTP $code"
+          if [ "$code" != 401 ] && [ "$code" != 403 ]; then docker logs ai; exit 1; fi
+
+      # Only code that reached `development` is published. Production later runs this same image.
+      - name: Publish image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$GITHUB_SHA" development; do
+            docker tag app:ci "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
