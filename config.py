@@ -44,7 +44,8 @@ AI_BACKEND = os.getenv("AI_BACKEND", "").strip().lower() or (
 
 PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gemini-3.5-flash")
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.1-flash-lite")
-MODEL_MAX_RETRIES = _int_env("MODEL_MAX_RETRIES", 3)
+# AIG-7: one try. Retries here were stacked under the backend's own, so one request could be billed several times.
+MODEL_MAX_RETRIES = _int_env("MODEL_MAX_RETRIES", 1)
 
 # ── Environment ───────────────────────────────────────────────────────────────
 # Anything other than development/local/test is treated as a deployed environment,
@@ -63,6 +64,12 @@ AUTH_ENABLED = bool(SERVICE_API_KEYS)
 MAX_UPLOAD_BYTES = _int_env("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)  # 10 MB default
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 ALLOWED_PAPER_TYPES = {"application/pdf"} | ALLOWED_IMAGE_TYPES
+
+# A PDF is rendered page by page in memory, so its length and page size are bounded (see pdf_limits.py).
+MAX_PDF_PAGES = _int_env("MAX_PDF_PAGES", 40)
+MAX_PAGE_PIXELS = _int_env("MAX_PAGE_PIXELS", 4_000_000)  # A4 at 200 DPI is about 3.9 million
+MAX_DOCUMENT_PIXELS = _int_env("MAX_DOCUMENT_PIXELS", 100_000_000)  # about 300 MB of page images
+MAX_PARALLEL_EXTRACTIONS = _int_env("MAX_PARALLEL_EXTRACTIONS", 2)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 # Empty = no cross-origin access (same-origin only). Never use "*".

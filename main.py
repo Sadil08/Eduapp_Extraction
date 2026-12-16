@@ -16,6 +16,7 @@ import os
 import base64
 
 import config
+import pdf_limits
 from auth import require_api_key
 
 logging.basicConfig(
@@ -383,7 +384,8 @@ class PaperExtractionResponse(BaseModel):
     questionImages: Optional[List[Optional[str]]] = None  # base64 PNG - one per question (null if failed)
 
 
-@app.post("/extract-paper", response_model=PaperExtractionResponse, dependencies=[Depends(require_api_key)])
+@app.post("/extract-paper", response_model=PaperExtractionResponse,
+          dependencies=[Depends(require_api_key), Depends(pdf_limits.extraction_slot)])
 async def extract_paper(
     request: Request,
     questionPaper: UploadFile = File(...),
@@ -417,41 +419,28 @@ async def extract_paper(
             questionPaper, config.ALLOWED_PAPER_TYPES, "question paper")
         q_mime = questionPaper.content_type or "application/pdf"
 
+        # Both documents are checked before any work is done on either
+        answer_bytes, a_mime = None, None
+        if answerPaper:
+            answer_bytes = await _read_upload_validated(
+                answerPaper, config.ALLOWED_PAPER_TYPES, "answer paper")
+            a_mime = answerPaper.content_type or "application/pdf"
+        if q_mime.startswith("application/pdf"):
+            await pdf_limits.off_loop(pdf_limits.check_pdf, question_bytes, "question paper")
+        if answer_bytes and a_mime.startswith("application/pdf"):
+            await pdf_limits.off_loop(pdf_limits.check_pdf, answer_bytes, "answer paper")
+
         # Convert PDF pages to PIL images, collect text blocks and vector drawings
         page_pil_images = []    # PIL Images (RGB), one per page
         page_text_data  = []    # Text blocks per page (for question boundary + compaction)
         page_drawing_data = []  # Vector drawings per page (for diagram detection)
         if q_mime.startswith("application/pdf"):
             try:
-                import fitz  # PyMuPDF
-                pdf_doc = fitz.open(stream=question_bytes, filetype="pdf")
-                scale = 200 / 72  # 200 DPI
-                mat = fitz.Matrix(scale, scale)
-                print(f"[PAPER EXTRACTION] Converting {len(pdf_doc)} PDF pages to PIL images...")
-                for page_num in range(len(pdf_doc)):
-                    page = pdf_doc[page_num]
-                    # Force RGB colorspace — avoids issues with CMYK/grayscale PDFs
-                    pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB)
-                    # Direct PIL conversion via raw samples — no intermediate PNG encode/decode
-                    pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    page_pil_images.append(pil_img)
-                    # Text blocks: (x0,y0,x1,y1,text,block_no,block_type) in PDF pts
-                    # Words: (x0,y0,x1,y1,word,block_no,line_no,word_no) in PDF pts
-                    page_text_data.append({
-                        "blocks": page.get_text("blocks"),
-                        "words": page.get_text("words"),
-                        "page_width": page.rect.width,  # PDF pts, used for left-margin ratio
-                        "scale": scale,
-                    })
-                    # Vector drawings (coordinate axes, shapes, dashed lines, etc.)
-                    page_drawing_data.append(page.get_drawings())
-                pdf_doc.close()
+                page_pil_images, page_text_data, page_drawing_data = await pdf_limits.off_loop(
+                    pdf_limits.render_pages, question_bytes)
                 print(f"[PAPER EXTRACTION] Converted {len(page_pil_images)} pages")
-            except ImportError:
-                print("[PAPER EXTRACTION] PyMuPDF not installed, skipping page image conversion")
-            except Exception as img_err:
-                print(f"[PAPER EXTRACTION] PDF→PIL conversion failed: {img_err}")
-                import traceback; traceback.print_exc()
+            except Exception:
+                logger.exception("PDF page rendering failed; continuing without page images")
 
         # Build the parts list for Gemini
         parts = []
@@ -459,10 +448,7 @@ async def extract_paper(
         parts.append(question_part)
 
         answer_part = None
-        if answerPaper:
-            answer_bytes = await _read_upload_validated(
-                answerPaper, config.ALLOWED_PAPER_TYPES, "answer paper")
-            a_mime = answerPaper.content_type or "application/pdf"
+        if answer_bytes:
             answer_part = make_part(answer_bytes, a_mime)
             parts.append(answer_part)
 
@@ -909,109 +895,114 @@ IMPORTANT:
 
         # Track the crop_bottom used for each (question_index, page_index) so that
         # the NEXT question can fall back to it when its own start cannot be found.
-        prev_crop_bottom: dict = {}   # key: page_idx → last known crop_bottom on that page
+        def build_question_images() -> List[Optional[str]]:
+            prev_crop_bottom: dict = {}   # key: page_idx → last known crop_bottom on that page
 
-        question_images_b64: List[Optional[str]] = []
-        if page_pil_images:
-            print(f"[PAPER EXTRACTION] Generating question images for {len(questions)} questions...")
-            for qi, q in enumerate(questions):
-                sp = (q.startPage or 1) - 1   # 0-indexed start page
-                ep = (q.endPage or q.startPage or 1) - 1   # 0-indexed end page
-                sp = max(0, min(sp, len(page_pil_images) - 1))
-                ep = max(sp, min(ep, len(page_pil_images) - 1))
+            question_images_b64: List[Optional[str]] = []
+            if page_pil_images:
+                print(f"[PAPER EXTRACTION] Generating question images for {len(questions)} questions...")
+                for qi, q in enumerate(questions):
+                    sp = (q.startPage or 1) - 1   # 0-indexed start page
+                    ep = (q.endPage or q.startPage or 1) - 1   # 0-indexed end page
+                    sp = max(0, min(sp, len(page_pil_images) - 1))
+                    ep = max(sp, min(ep, len(page_pil_images) - 1))
 
-                next_q = questions[qi + 1] if qi + 1 < len(questions) else None
-                next_q_num = next_q.questionNumber if next_q else None
+                    next_q = questions[qi + 1] if qi + 1 < len(questions) else None
+                    next_q_num = next_q.questionNumber if next_q else None
 
-                try:
-                    compacted_strips = []
-                    for pi in range(sp, ep + 1):
-                        page_img = page_pil_images[pi]
-                        crop_top    = 0
-                        crop_bottom = page_img.height
-
-                        if pi == sp:
-                            # Pass HDR_EXCL_PX as min_y_px so page-number words
-                            # at the top of the page are never mistaken for Q1/Q2/Q3
-                            y_start = find_question_y_on_page(
-                                pi, q.questionNumber, min_y_px=HDR_EXCL_PX)
-                            if y_start is not None:
-                                crop_top = max(0, y_start - 15)
-                                print(f"  Q{q.questionNumber}: start found at y={y_start}px on page {pi+1}")
-                            else:
-                                # Fallback: use the previous question's crop_bottom on
-                                # this same page as our crop_top.  This handles the
-                                # common case where the question number is not found
-                                # (e.g. Q3 on a page that also prints "3" as page-number
-                                # in a different position) but we know where Q2 ended.
-                                fallback = prev_crop_bottom.get(pi)
-                                if fallback is not None:
-                                    crop_top = fallback
-                                    print(f"  Q{q.questionNumber}: start NOT found — "
-                                          f"using prev boundary y={crop_top}px on page {pi+1}")
-                                else:
-                                    print(f"  Q{q.questionNumber}: start NOT found, no fallback")
-
-                        if pi == ep and next_q_num:
-                            # Always search for the next question on this page as a boundary.
-                            y_end = find_question_y_on_page(pi, next_q_num, min_y_px=HDR_EXCL_PX)
-                            if y_end is not None and y_end > crop_top + 80:
-                                crop_bottom = min(y_end + 5, page_img.height)
-                                print(f"  Q{q.questionNumber}: bottom boundary Q{next_q_num} at y={y_end}px")
-                                print(f"  Q{q.questionNumber}: found Q{next_q_num} boundary at y={y_end}px on page {pi+1}")
-                            elif y_end is not None:
-                                print(f"  Q{q.questionNumber}: ignored suspicious Q{next_q_num} boundary at y={y_end}px "
-                                      f"(only {y_end - crop_top}px below crop_top={crop_top}px — likely false positive)")
-
-                        raw_strip = page_img.crop((0, crop_top, page_img.width, crop_bottom))
-
-                        # Record crop_bottom for this page so the next question can
-                        # use it as a fallback crop_top if its own start is not found.
-                        prev_crop_bottom[pi] = crop_bottom
-
-                        # Header exclusion only on pages that are NOT the start page
-                        # (the start page's crop already begins below the header).
-                        # Footer exclusion on every page so Cambridge © line is removed.
-                        hdr = HDR_EXCL_PX if pi != sp else 0
-
-                        compacted = compact_to_text_blocks(
-                            raw_strip, pi,
-                            crop_top_page_px=crop_top,
-                            crop_bottom_page_px=crop_bottom,
-                            excl_top_page_px=hdr,
-                            excl_bot_page_px=FTR_EXCL_PX,
-                        )
-                        compacted_strips.append(compacted)
-
-                    # Stitch compacted strips vertically
-                    if len(compacted_strips) == 1:
-                        final_img = compacted_strips[0]
-                    else:
-                        max_w   = max(s.width  for s in compacted_strips)
-                        total_h = sum(s.height for s in compacted_strips)
-                        final_img = Image.new("RGB", (max_w, total_h), (255, 255, 255))
-                        y_off = 0
-                        for s in compacted_strips:
-                            final_img.paste(s, (0, y_off))
-                            y_off += s.height
-
-                    buf = io.BytesIO()
-                    final_img.save(buf, format="PNG", optimize=True)
-                    question_images_b64.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-                    print(f"  Q{q.questionNumber}: pages {sp+1}-{ep+1} → "
-                          f"final {final_img.width}x{final_img.height}px")
-
-                except Exception as q_err:
-                    print(f"  Q{q.questionNumber}: failed ({q_err}), fallback to full page")
-                    import traceback; traceback.print_exc()
                     try:
-                        buf = io.BytesIO()
-                        page_pil_images[sp].save(buf, format="PNG", optimize=True)
-                        question_images_b64.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-                    except Exception:
-                        question_images_b64.append(None)
+                        compacted_strips = []
+                        for pi in range(sp, ep + 1):
+                            page_img = page_pil_images[pi]
+                            crop_top    = 0
+                            crop_bottom = page_img.height
 
-            print(f"[PAPER EXTRACTION] Generated {len(question_images_b64)} question images")
+                            if pi == sp:
+                                # Pass HDR_EXCL_PX as min_y_px so page-number words
+                                # at the top of the page are never mistaken for Q1/Q2/Q3
+                                y_start = find_question_y_on_page(
+                                    pi, q.questionNumber, min_y_px=HDR_EXCL_PX)
+                                if y_start is not None:
+                                    crop_top = max(0, y_start - 15)
+                                    print(f"  Q{q.questionNumber}: start found at y={y_start}px on page {pi+1}")
+                                else:
+                                    # Fallback: use the previous question's crop_bottom on
+                                    # this same page as our crop_top.  This handles the
+                                    # common case where the question number is not found
+                                    # (e.g. Q3 on a page that also prints "3" as page-number
+                                    # in a different position) but we know where Q2 ended.
+                                    fallback = prev_crop_bottom.get(pi)
+                                    if fallback is not None:
+                                        crop_top = fallback
+                                        print(f"  Q{q.questionNumber}: start NOT found — "
+                                              f"using prev boundary y={crop_top}px on page {pi+1}")
+                                    else:
+                                        print(f"  Q{q.questionNumber}: start NOT found, no fallback")
+
+                            if pi == ep and next_q_num:
+                                # Always search for the next question on this page as a boundary.
+                                y_end = find_question_y_on_page(pi, next_q_num, min_y_px=HDR_EXCL_PX)
+                                if y_end is not None and y_end > crop_top + 80:
+                                    crop_bottom = min(y_end + 5, page_img.height)
+                                    print(f"  Q{q.questionNumber}: bottom boundary Q{next_q_num} at y={y_end}px")
+                                    print(f"  Q{q.questionNumber}: found Q{next_q_num} boundary at y={y_end}px on page {pi+1}")
+                                elif y_end is not None:
+                                    print(f"  Q{q.questionNumber}: ignored suspicious Q{next_q_num} boundary at y={y_end}px "
+                                          f"(only {y_end - crop_top}px below crop_top={crop_top}px — likely false positive)")
+
+                            raw_strip = page_img.crop((0, crop_top, page_img.width, crop_bottom))
+
+                            # Record crop_bottom for this page so the next question can
+                            # use it as a fallback crop_top if its own start is not found.
+                            prev_crop_bottom[pi] = crop_bottom
+
+                            # Header exclusion only on pages that are NOT the start page
+                            # (the start page's crop already begins below the header).
+                            # Footer exclusion on every page so Cambridge © line is removed.
+                            hdr = HDR_EXCL_PX if pi != sp else 0
+
+                            compacted = compact_to_text_blocks(
+                                raw_strip, pi,
+                                crop_top_page_px=crop_top,
+                                crop_bottom_page_px=crop_bottom,
+                                excl_top_page_px=hdr,
+                                excl_bot_page_px=FTR_EXCL_PX,
+                            )
+                            compacted_strips.append(compacted)
+
+                        # Stitch compacted strips vertically
+                        if len(compacted_strips) == 1:
+                            final_img = compacted_strips[0]
+                        else:
+                            max_w   = max(s.width  for s in compacted_strips)
+                            total_h = sum(s.height for s in compacted_strips)
+                            final_img = Image.new("RGB", (max_w, total_h), (255, 255, 255))
+                            y_off = 0
+                            for s in compacted_strips:
+                                final_img.paste(s, (0, y_off))
+                                y_off += s.height
+
+                        buf = io.BytesIO()
+                        final_img.save(buf, format="PNG", optimize=True)
+                        question_images_b64.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+                        print(f"  Q{q.questionNumber}: pages {sp+1}-{ep+1} → "
+                              f"final {final_img.width}x{final_img.height}px")
+
+                    except Exception as q_err:
+                        print(f"  Q{q.questionNumber}: failed ({q_err}), fallback to full page")
+                        import traceback; traceback.print_exc()
+                        try:
+                            buf = io.BytesIO()
+                            page_pil_images[sp].save(buf, format="PNG", optimize=True)
+                            question_images_b64.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+                        except Exception:
+                            question_images_b64.append(None)
+
+                print(f"[PAPER EXTRACTION] Generated {len(question_images_b64)} question images")
+            return question_images_b64
+
+        # cutting and compressing pictures is slow: off the event loop, so other requests are still answered
+        question_images_b64 = await asyncio.to_thread(build_question_images)
 
         return PaperExtractionResponse(
             questions=questions,
