@@ -97,3 +97,31 @@ def test_page_images_stay_within_the_memory_budget():
 
     images, text, _ = pdf_limits.render_pages(pdf(2))  # ordinary A4 keeps 200 DPI
     assert text[0]["scale"] == pytest.approx(200 / 72)
+
+
+def test_question_pictures_are_cut_off_the_event_loop(client, monkeypatch):
+    """SCL-8: cutting and compressing pictures must not stop the service answering anything else."""
+    app, calls = client
+    import main
+    from PIL import Image
+
+    monkeypatch.setattr(
+        main.model_loader, "predict_with_parts",
+        lambda parts, prompt: ('{"questions": [{"questionNumber": 1, "text": "Q", "startPage": 1, "endPage": 1}]}',
+                               {"prompt_token_count": 1, "candidates_token_count": 1}))
+    on_loop = []
+    save = Image.Image.save
+
+    def watched(image, *args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return save(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", watched)
+    response = extract(app, pdf(1))
+    assert response.status_code == 200
+    assert response.json()["questionImages"]
+    assert on_loop and not any(on_loop)
