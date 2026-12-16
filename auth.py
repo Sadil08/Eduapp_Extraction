@@ -12,6 +12,7 @@ production.
 """
 from __future__ import annotations
 
+import hmac
 import logging
 
 from fastapi import Header, HTTPException, status
@@ -39,7 +40,10 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     """FastAPI dependency: reject requests without a valid X-API-Key header."""
     if not config.AUTH_ENABLED:
         return
-    if not x_api_key or x_api_key not in config.SERVICE_API_KEYS:
+    # SEC-7: compare every key in constant time, so response times say nothing about how close a guess was.
+    sent = (x_api_key or "").encode()
+    matches = [hmac.compare_digest(sent, key.encode()) for key in config.SERVICE_API_KEYS]
+    if not sent or not any(matches):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key.",

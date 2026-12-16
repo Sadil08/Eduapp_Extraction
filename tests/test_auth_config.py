@@ -98,6 +98,19 @@ class TestAuth:
         assert _run(auth.require_api_key("k1")) is None
         assert _run(auth.require_api_key("k2")) is None
 
+    # SEC-7: keys are compared in constant time; odd input is refused, not an error.
+    def test_key_comparison_is_constant_time_and_takes_any_text(self, monkeypatch):
+        auth = self._reload_auth(monkeypatch, "k1,k2")
+        seen = []
+        real = auth.hmac.compare_digest
+        monkeypatch.setattr(auth.hmac, "compare_digest", lambda x, y: seen.append(y) or real(x, y))
+        assert _run(auth.require_api_key("k1")) is None
+        assert sorted(seen) == [b"k1", b"k2"]  # every key is checked, whichever matches
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as ei:
+            _run(auth.require_api_key("kléé"))
+        assert ei.value.status_code == 401
+
     # SEC-1: fail-closed — a deployed environment must refuse to start without a key.
     def test_production_without_key_fails_closed(self, monkeypatch):
         import config, auth
