@@ -64,6 +64,12 @@ MAX_UPLOAD_BYTES = _int_env("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)  # 10 MB defau
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 ALLOWED_PAPER_TYPES = {"application/pdf"} | ALLOWED_IMAGE_TYPES
 
+# A PDF is rendered page by page in memory, so its length and page size are bounded (see pdf_limits.py).
+MAX_PDF_PAGES = _int_env("MAX_PDF_PAGES", 40)
+MAX_PAGE_PIXELS = _int_env("MAX_PAGE_PIXELS", 4_000_000)  # A4 at 200 DPI is about 3.9 million
+MAX_DOCUMENT_PIXELS = _int_env("MAX_DOCUMENT_PIXELS", 100_000_000)  # about 300 MB of page images
+MAX_PARALLEL_EXTRACTIONS = _int_env("MAX_PARALLEL_EXTRACTIONS", 2)
+
 # ── CORS ──────────────────────────────────────────────────────────────────────
 # Empty = no cross-origin access (same-origin only). Never use "*".
 CORS_ALLOWED_ORIGINS = _csv_env("CORS_ALLOWED_ORIGINS")

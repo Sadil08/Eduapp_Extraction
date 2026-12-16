@@ -16,6 +16,7 @@ import os
 import base64
 
 import config
+import pdf_limits
 from auth import require_api_key
 
 logging.basicConfig(
@@ -383,7 +384,8 @@ class PaperExtractionResponse(BaseModel):
     questionImages: Optional[List[Optional[str]]] = None  # base64 PNG - one per question (null if failed)
 
 
-@app.post("/extract-paper", response_model=PaperExtractionResponse, dependencies=[Depends(require_api_key)])
+@app.post("/extract-paper", response_model=PaperExtractionResponse,
+          dependencies=[Depends(require_api_key), Depends(pdf_limits.extraction_slot)])
 async def extract_paper(
     request: Request,
     questionPaper: UploadFile = File(...),
@@ -417,41 +419,28 @@ async def extract_paper(
             questionPaper, config.ALLOWED_PAPER_TYPES, "question paper")
         q_mime = questionPaper.content_type or "application/pdf"
 
+        # Both documents are checked before any work is done on either
+        answer_bytes, a_mime = None, None
+        if answerPaper:
+            answer_bytes = await _read_upload_validated(
+                answerPaper, config.ALLOWED_PAPER_TYPES, "answer paper")
+            a_mime = answerPaper.content_type or "application/pdf"
+        if q_mime.startswith("application/pdf"):
+            await pdf_limits.off_loop(pdf_limits.check_pdf, question_bytes, "question paper")
+        if answer_bytes and a_mime.startswith("application/pdf"):
+            await pdf_limits.off_loop(pdf_limits.check_pdf, answer_bytes, "answer paper")
+
         # Convert PDF pages to PIL images, collect text blocks and vector drawings
         page_pil_images = []    # PIL Images (RGB), one per page
         page_text_data  = []    # Text blocks per page (for question boundary + compaction)
         page_drawing_data = []  # Vector drawings per page (for diagram detection)
         if q_mime.startswith("application/pdf"):
             try:
-                import fitz  # PyMuPDF
-                pdf_doc = fitz.open(stream=question_bytes, filetype="pdf")
-                scale = 200 / 72  # 200 DPI
-                mat = fitz.Matrix(scale, scale)
-                print(f"[PAPER EXTRACTION] Converting {len(pdf_doc)} PDF pages to PIL images...")
-                for page_num in range(len(pdf_doc)):
-                    page = pdf_doc[page_num]
-                    # Force RGB colorspace — avoids issues with CMYK/grayscale PDFs
-                    pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB)
-                    # Direct PIL conversion via raw samples — no intermediate PNG encode/decode
-                    pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    page_pil_images.append(pil_img)
-                    # Text blocks: (x0,y0,x1,y1,text,block_no,block_type) in PDF pts
-                    # Words: (x0,y0,x1,y1,word,block_no,line_no,word_no) in PDF pts
-                    page_text_data.append({
-                        "blocks": page.get_text("blocks"),
-                        "words": page.get_text("words"),
-                        "page_width": page.rect.width,  # PDF pts, used for left-margin ratio
-                        "scale": scale,
-                    })
-                    # Vector drawings (coordinate axes, shapes, dashed lines, etc.)
-                    page_drawing_data.append(page.get_drawings())
-                pdf_doc.close()
+                page_pil_images, page_text_data, page_drawing_data = await pdf_limits.off_loop(
+                    pdf_limits.render_pages, question_bytes)
                 print(f"[PAPER EXTRACTION] Converted {len(page_pil_images)} pages")
-            except ImportError:
-                print("[PAPER EXTRACTION] PyMuPDF not installed, skipping page image conversion")
-            except Exception as img_err:
-                print(f"[PAPER EXTRACTION] PDF→PIL conversion failed: {img_err}")
-                import traceback; traceback.print_exc()
+            except Exception:
+                logger.exception("PDF page rendering failed; continuing without page images")
 
         # Build the parts list for Gemini
         parts = []
@@ -459,10 +448,7 @@ async def extract_paper(
         parts.append(question_part)
 
         answer_part = None
-        if answerPaper:
-            answer_bytes = await _read_upload_validated(
-                answerPaper, config.ALLOWED_PAPER_TYPES, "answer paper")
-            a_mime = answerPaper.content_type or "application/pdf"
+        if answer_bytes:
             answer_part = make_part(answer_bytes, a_mime)
             parts.append(answer_part)
 

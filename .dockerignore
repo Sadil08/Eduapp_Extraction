@@ -5,4 +5,5 @@
 !config.py
 !main.py
 !model_loader.py
+!pdf_limits.py
 !token_logger.py

@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 ENVIRONMENT=production
 COPY requirements-prod.txt .
 RUN pip install --no-cache-dir -r requirements-prod.txt
 
-COPY auth.py config.py main.py model_loader.py token_logger.py ./
+COPY auth.py config.py main.py model_loader.py pdf_limits.py token_logger.py ./
 RUN useradd --system app && mkdir logs && chown app logs
 USER app
 EXPOSE 8000
