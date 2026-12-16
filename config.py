@@ -44,7 +44,8 @@ AI_BACKEND = os.getenv("AI_BACKEND", "").strip().lower() or (
 
 PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gemini-3.5-flash")
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.1-flash-lite")
-MODEL_MAX_RETRIES = _int_env("MODEL_MAX_RETRIES", 3)
+# AIG-7: one try. Retries here were stacked under the backend's own, so one request could be billed several times.
+MODEL_MAX_RETRIES = _int_env("MODEL_MAX_RETRIES", 1)
 
 # ── Environment ───────────────────────────────────────────────────────────────
 # Anything other than development/local/test is treated as a deployed environment,
