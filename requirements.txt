@@ -1,6 +1,11 @@
 fastapi==0.109.0
 uvicorn==0.27.0
-python-multipart==0.0.6
+python-multipart>=0.0.30
 pillow>=10.2.0
 google-cloud-aiplatform>=1.38.0
 python-dotenv
+PyMuPDF>=1.24.3
+numpy>=1.26.0
+slowapi==0.1.9
+tenacity==9.1.4
+google-genai>=1.0
